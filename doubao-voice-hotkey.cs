@@ -9,7 +9,7 @@ using System.IO;
 static class P
 {
     // ---------- configuration ----------
-    const int VK_HOT = 0x25;      // VK_RIGHT. F9 = 0x78, F10 = 0x79, ScrollLock = 0x91 ...
+    const int VK_HOT = 0xAC;      // VK_BROWSER_HOME. F9 = 0x78, F10 = 0x79, ScrollLock = 0x91 ...
     const byte VK_SPACE = 0x20;
     const int WM_HOTKEY = 0x0312;
     const int ARM_DELAY = 280;    // ms to let the window take focus before "holding Space"
@@ -210,3 +210,4 @@ static class P
         }
     }
 }
+
