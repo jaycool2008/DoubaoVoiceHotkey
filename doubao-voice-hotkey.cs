@@ -85,6 +85,9 @@ static class P
 
     // ---------- win32 ----------
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int x; public int y; }
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    const uint MOUSEEVENTF_LEFTUP = 0x0004;
     [StructLayout(LayoutKind.Sequential)]
     struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; }
     [StructLayout(LayoutKind.Sequential)]
@@ -120,6 +123,10 @@ static class P
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern IntPtr ShellExecuteW(IntPtr h, string op, string file, string prm, string dir, int show);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
 
     delegate bool EnumProc2(IntPtr h, IntPtr l);
 
@@ -159,6 +166,28 @@ static class P
         AttachThreadInput(cur, fg, false);
     }
 
+    // put keyboard focus into Doubao's message box, otherwise Space only scrolls the chat
+    static void FocusInput(IntPtr hwnd)
+    {
+        RECT r;
+        if (!GetWindowRect(hwnd, out r)) return;
+        int w = r.Right - r.Left;
+        int h = r.Bottom - r.Top;
+        int x = r.Left + w / 2;
+        int y = r.Bottom - Math.Max(90, (int)(h * 0.12));
+
+        POINT old;
+        GetCursorPos(out old);
+        SetCursorPos(x, y);
+        Sleep(30);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+        Sleep(20);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+        Sleep(50);
+        SetCursorPos(old.x, old.y);
+        L("click input @" + x + "," + y);
+    }
+
     // st: 0 idle, 1 armed, 2 talking
     static int st = 0;
     static uint t0 = 0;
@@ -182,6 +211,7 @@ static class P
         }
         if (db == IntPtr.Zero) { L("no window"); return; }
         Fg(db);
+        FocusInput(db);
         st = 1;
         t0 = (uint)Environment.TickCount + ARM_DELAY;
         L("arm");
@@ -290,3 +320,4 @@ static class P
         return PeekMessageW(out m, IntPtr.Zero, 0, 0, 1) != 0;
     }
 }
+
