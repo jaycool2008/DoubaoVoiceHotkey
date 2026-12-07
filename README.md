@@ -1,63 +1,51 @@
-# DoubaoVoice · 豆包语音全局热键
+# DoubaoVoice · 用键盘语音键给豆包听写
 
-按住 **浏览器主页键（VK_BROWSER_HOME，`0xAC`）**，在任何软件的前台界面，直接让豆包的输入框开始语音听写——不用先切窗口、不用点麦克风。
+按一下键盘上的**语音键**，豆包自动跳到前台开始录音；说完再按一下，文字直接落进豆包输入框。在任何软件的前台都能用。
 
 > 适用于豆包桌面版（DoubaoWork / 豆包工作）输入框上那条「点击或按住空格说话」。
 
-## 为什么是"按住单键"而不是 Ctrl+Alt+V 这类组合键
+## 这颗语音键为什么这么特殊
 
-豆包输入框底部的提示写的是「点击或按住空格说话」，它的判定非常严格，实测结论：
+键盘上那颗带麦克风图标的「语音键」，**不发送任何虚拟键码**。实测结论：
 
-| 输入 | 结果 |
+| 手段 | 结果 |
 |---|---|
-| 纯 `Space` down / up | 立刻进入录音，松手后识别上屏 ✅ |
-| 按住 `Ctrl` / `Alt` 再发 `Space` | 完全不触发，什么都不发生 ❌ |
+| `GetAsyncKeyState`（轮询 256 个 VK） | 完全读不到，按住多久都没有状态变化 ❌ |
+| `RegisterHotKey`（注册全局热键） | 注册不上，它没有 VK ❌ |
+| `WH_KEYBOARD_LL`（低层键盘钩子） | 收不到 ❌ |
+| **Raw Input（HID 原始输入）** | **能收到：按下 `03 CF 00`，松开 `03 00 00`** ✅ |
 
-所以全局热键不能带修饰键，只能用无修饰的单键。默认用**浏览器主页键**（很多键盘上的小房子 / 🏠 图标，笔记本常见于 F 区或方向键上方），它不参与打字，实测注册与触发都正常，而且它原本的功能只是"打开浏览器主页"，被占用几乎没有损失。
+它发的是 HID 消费类（Consumer Page 0x0C）的 **Usage 0x0CF = Voice Command**（微软定义的语音命令键）。
 
-不建议用字母、数字、方向键：它们被独占后，所有软件里都打不出对应字符 / 光标不能移动。
+而且这颗键是**脉冲式**的：按下瞬间发一次 `0x0CF`，约 90 ms 后就补一条 `0x0000` 清零，之后不管你按住多久都不再发事件，直到松手才又补一条清零。所以系统层面拿不到「按了多久」，程序只能做成「按一下开始 / 再按一下结束」。
 
 ## 原理
 
-1. `RegisterHotKey` 独占热键——前台程序收不到这个键，不会被别的软件误响应。
-2. 收到 `WM_HOTKEY` → `EnumWindows` 找标题以「豆包工作」/「豆包」结尾的可见窗口。
-3. 没找到就用 `ShellExecute` 把豆包拉起来，等 5.5 秒再找一次。
-4. `AttachThreadInput` + `SetForegroundWindow` 抢前台（绕开 Windows 前台锁定）。
-5. 等 280 ms 让窗口和输入框拿到焦点，`keybd_event` 发 `Space` down —— 等于"按住空格"。
-6. 主循环用 `GetAsyncKeyState` 轮询热键是否松开，松开立刻发 `Space` up → 豆包结束录音、识别结果落进输入框。
-
-因为按下时要先抢前台，**按住热键后停半秒再说**，开头不容易被吞。
+1. 注册 Raw Input（`RIDEV_INPUTSINK`，Usage Page 0x0C / Usage 0x01），后台也能收到全系统 HID 报告。
+2. 收到 usage `0x0CF` → 切换状态：
+   - 空闲时：`EnumWindows` 找标题以「豆包工作」/「豆包」结尾的窗口，没找到就用 `ShellExecute` 拉起豆包；`AttachThreadInput` + `SetForegroundWindow` 抢到前台。
+   - 等 280 ms 让输入框拿到焦点，`keybd_event` 发 `Space` down —— 等于"按住空格说话"，开始录音。
+   - 再收到 `0x0CF`：发 `Space` up，豆包结束录音、文字上屏。
+3. 安全兜底：90 秒还没结束就自动发 `Space` up，避免一直占着麦克风。
+4. 400 ms 去抖，防止键盘重复报告把录音瞬间开关。
 
 ## 用法
 
-- 按住主页键 → 说 → 松开
-- 识别结果在豆包输入框里，回车才发送
-- 想说长一点就多按一会儿，松手即结束
+1. 按一下语音键 → 豆包到前台，出现录音条，开口说话
+2. 说完再按一下语音键 → 录音结束，文字进输入框
+3. 回车发送
 
-## 改键位
+## 换一颗键
 
-两个办法。
-
-**一、用附带的抓键工具**（不知道某个键的码时最省事）：
+如果你的键盘没有语音键，或者想用别的 HID 消费类键，先用 `hidprobe.cs` 查它的 usage：
 
 ```powershell
-csc /target:winexe /out:GrabKey.exe grabkey2.cs
-.\GrabKey.exe      # 然后按一下你想用的键
-type grabkey.txt   # 里面就写着 VK=0x..
+csc /target:winexe /out:hidprobe.exe hidprobe.cs
+.\hidprobe.exe        # 按一下目标键
+type grabbaby.txt     # 看 RAWHID 后面那串，例如 03 CF 00 → usage 0x0CF
 ```
 
-它用 `GetAsyncKeyState` 轮询 256 个虚拟键，不装钩子，按完把 `VK / 十进制 / 键名 / 是否带修饰键` 写进 `grabkey.txt`。
-
-**二、直接改常量**：
-
-```csharp
-const int VK_HOT = 0xAC;   // VK_BROWSER_HOME 浏览器主页键
-// F9 = 0x78    F10 = 0x79    ScrollLock = 0x91    右Ctrl = 0xA3    Pause = 0x13
-```
-
-改完重新跑 `build.ps1`。完整虚拟键码表：<https://learn.microsoft.com/windows/win32/inputdev/virtual-key-codes>
-
-> 注册失败时日志会是 `start reg=False`，说明该键已被别的程序占用（比如媒体键常被系统或播放器抢占），换一个即可。
+然后把 `doubao-voice-hotkey.cs` 里的 `VOICE_USAGE` 改成对应值。注意它是**第 2、3 字节组成的小端 usage**，第 1 字节是 report id。
 
 ## 编译
 
@@ -65,41 +53,35 @@ const int VK_HOT = 0xAC;   // VK_BROWSER_HOME 浏览器主页键
 powershell -File build.ps1
 ```
 
-用 Windows 自带的 `csc.exe`（.NET Framework 4.x），**不需要装 .NET SDK，也不需要 pwsh**。
+用 Windows 自带的 `csc.exe`（.NET Framework 4.x），不需要 .NET SDK，也不需要 pwsh。
 
 ## 开机自启
-
-写一个注册表 `Run` 项即可：
 
 ```powershell
 Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' `
   -Name 'DoubaoVoiceHotkey' -Value '"D:\path\to\DoubaoVoice.exe"'
 ```
 
-程序是 `winexe`，常驻无窗口、无托盘图标、约 9 KB。日志写在 exe 同目录的 `dbv_exe.log`：
+程序是 `winexe`，无窗口无托盘，常驻约 6 MB。日志写在 exe 同目录 `dbv_exe.log`：
 
 ```
-start reg=True log=...
-arm          ← 已抢到前台，等待焦点
-talk start   ← 空格按下，开始录音
-talk end     ← 热键松开，空格抬起
+start rawinput=True log=...
+voice key (report=3)   ← 收到语音键
+arm                    ← 已抢到前台，等焦点
+talk start             ← 空格按下，录音中
+talk end (toggle)      ← 空格抬起，结束
 ```
 
-## 豆包 exe 是怎么找到的
+## 豆包 exe 怎么找到的
 
-程序不写死路径，依次尝试：
-
-1. 已运行的 `DoubaoWork` 进程的真实映像路径；
-2. `%LOCALAPPDATA%\DoubaoWork\Application\app\DoubaoWork.exe`、`Program Files`、`Program Files (x86)`；
-3. 注册表 `Uninstall` 项里 DisplayName 含 "Doubao" 的 `InstallLocation`。
-
-都找不到就只写日志、不自动启动——此时手动打开一次豆包即可，热键本身照常工作。
+程序不写死路径，依次尝试：已运行的 `DoubaoWork` 进程映像路径 → `%LOCALAPPDATA%\DoubaoWork\Application\app\DoubaoWork.exe` / `Program Files` / `Program Files (x86)` → 注册表 `Uninstall` 里 DisplayName 含 "Doubao" 的 `InstallLocation`。都找不到就只记日志、不自动启动，热键本身照常工作。
 
 ## 已知限制
 
-- 热键被本程序独占，其它软件（游戏、IDE、截图工具）收不到这个键。这是有意的，否则会到处误触发。
-- 依赖豆包当前「按住空格说话」的实现；豆包若改交互，需要同步改这里。
-- 它只负责"把语音变成豆包输入框里的文字"。想在**其它软件**里语音打字，用系统输入法（讯飞 `F6`、搜狗 `Ctrl+Shift+V` 之类）更合适，两者可以并存。
+- 这颗键被本程序接管后，不再触发它原本的功能（通常被系统忽略，基本无感）。
+- 只能「按一下开始 / 按一下结束」，做不到「按住说、松手停」——原因见上，是键盘固件只发一次脉冲。
+- 依赖豆包「按住空格说话」的实现；豆包若改交互需同步改这里。
+- 想在其它软件里语音打字，用系统输入法（讯飞 `F6` 等）更合适，两者可并存。
 - 只在 Windows 上工作，需要 .NET Framework 4.x（Win10/11 自带）。
 
 ## License
