@@ -23,11 +23,18 @@
 
 1. 注册 Raw Input（`RIDEV_INPUTSINK`，Usage Page 0x0C / Usage 0x01），后台也能收到全系统 HID 报告。
 2. 收到 usage `0x0CF` → 切换状态：
-   - 空闲时：`EnumWindows` 找标题以「豆包工作」/「豆包」结尾的窗口，没找到就用 `ShellExecute` 拉起豆包；`AttachThreadInput` + `SetForegroundWindow` 抢到前台。
+   - 空闲时：先定位豆包主窗口——**按进程 `DoubaoWork` + 窗口尺寸（≥600×400、Chromium 顶层窗）识别**，按面积取最大那个；命中后缓存句柄，失效再重扫。标题匹配只作为旧版本兜底。没有豆包进程才用 `ShellExecute` 拉起，然后每 250 ms 轮询等窗口最多 12 秒。`AttachThreadInput` + `SetForegroundWindow` 抢到前台，抢不到就 minimize/restore 再抢一次。
    - 等 280 ms 让输入框拿到焦点，`keybd_event` 发 `Space` down —— 等于"按住空格说话"，开始录音。
    - 再收到 `0x0CF`：发 `Space` up，豆包结束录音、文字上屏。
 3. 安全兜底：90 秒还没结束就自动发 `Space` up，避免一直占着麦克风。
 4. 400 ms 去抖，防止键盘重复报告把录音瞬间开关。
+5. 进程自身声明 DPI 感知，窗口坐标与鼠标点击都按真实像素算，缩放不是 100% 也不会点偏。
+
+## 更新记录
+
+- **v7**：窗口识别从"标题必须等于/以豆包工作结尾"改为**按进程识别**。旧版在窗口标题为空、只有「豆包工作」四个字、或窗口最小化到托盘时会枚举不到，表现为按了语音键没反应、还会白等 5.5 秒并重复拉起豆包实例。v7 同时修掉重复启动和 DPI 点偏。
+- **v6**：改用键盘语音键（Raw Input 捕获 HID Voice Command 0x0CF），按一下开始、再按一下结束；补上「先点输入框取焦点」。
+- **v5**：抓键工具 + 浏览器主页键方案；**v4** 开源（MIT）。
 
 ## 用法
 

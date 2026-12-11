@@ -1,28 +1,36 @@
-// DoubaoVoice — hold the keyboard's Voice key (HID Consumer usage 0x0CF) anywhere,
-// and dictate straight into Doubao's input box ("click or hold Space to talk").
+// DoubaoVoice v7
+// Press the keyboard / remote Voice key (HID Consumer usage 0x0CF) anywhere,
+// and dictate straight into Doubao's input box.
 //
-// The Voice key sends no virtual-key code at all (GetAsyncKeyState / RegisterHotKey can't see it);
-// only Raw Input exposes it. Press = usage 0x0CF, release = usage 0x0000.
+// v7 changes:
+//   - locate Doubao's main window by PROCESS (DoubaoWork) + size, not by window title
+//     (title may be empty, short, or transient -> old build reported "no window")
+//   - only launch Doubao when no DoubaoWork process exists; wait for the window
+//     by polling instead of a blind 5.5 s sleep
+//   - DPI aware, so window rect and cursor coordinates use real pixels
 using System;
 using System.Text;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.IO;
+using System.Collections.Generic;
 
 static class P
 {
+    const string VERSION = "v7";
+
     // ---------- configuration ----------
     const int VOICE_USAGE = 0x0CF;   // HID Consumer Page "Voice Command"
     const byte VK_SPACE = 0x20;
     const int ARM_DELAY = 280;       // ms for the window to take focus before "holding Space"
     const int MAX_TALK_MS = 90000;   // safety: auto-release if no release report arrives
+    const int LAUNCH_WAIT_MS = 12000;
 
     const int WM_INPUT = 0x00FF;
     const uint RID_INPUT = 0x10000003;
     const uint RIDEV_INPUTSINK = 0x00000100;
     const int GWLP_WNDPROC = -4;
 
-    // ---------- state ----------
     static string AppDir
     {
         get
@@ -83,6 +91,12 @@ static class P
         return null;
     }
 
+    static bool AnyProcess()
+    {
+        try { return Process.GetProcessesByName("DoubaoWork").Length > 0; }
+        catch { return false; }
+    }
+
     // ---------- win32 ----------
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int x; public int y; }
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
@@ -113,6 +127,7 @@ static class P
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool f);
@@ -122,38 +137,106 @@ static class P
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc2 cb, IntPtr l);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern IntPtr ShellExecuteW(IntPtr h, string op, string file, string prm, string dir, int show);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
     delegate bool EnumProc2(IntPtr h, IntPtr l);
 
-    static readonly string TAG1 = "\u8C46\u5305\u5DE5\u4F5C";   // 豆包工作
-    static readonly string TAG2 = "\u8C46\u5305";               // 豆包
-    static IntPtr sFound = IntPtr.Zero;
+    static readonly string TAG2 = "\u8C46\u5305";   // 豆包（仅标题兜底时用）
+
+    static IntPtr sBest = IntPtr.Zero;
+    static long sBestArea = 0;
+    static bool sAllowTitleFallback = false;
     static EnumProc2 sCb;
     static WndProcD sWnd;
+    static IntPtr sCached = IntPtr.Zero;
 
     static void L(string s) { try { File.AppendAllText(LogPath, DateTime.Now.ToString("HH:mm:ss.fff") + " " + s + "\r\n"); } catch { } }
 
     static bool Pick(IntPtr h, IntPtr l)
     {
         if (!IsWindowVisible(h)) return true;
-        var sb = new StringBuilder(512);
-        GetWindowTextW(h, sb, 512);
-        string t = sb.ToString();
-        if (t.Length > 6 && (t.EndsWith(TAG1) || t.EndsWith(TAG2))) { sFound = h; return false; }
+        RECT r;
+        if (!GetWindowRect(h, out r)) return true;
+        int w = r.Right - r.Left, hh = r.Bottom - r.Top;
+        if (w < 600 || hh < 400) return true;          // skip float ball / tray popups
+
+        uint pid;
+        GetWindowThreadProcessId(h, out pid);
+
+        var cls = new StringBuilder(256);
+        GetClassNameW(h, cls, 256);
+        bool chrome = cls.ToString().Trim().Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase);
+
+        bool match;
+        string title = "";
+        if (sAllowTitleFallback)
+        {
+            var sb = new StringBuilder(512);
+            GetWindowTextW(h, sb, 512);
+            title = sb.ToString();
+            match = title.Length > 0 && title.IndexOf(TAG2, StringComparison.Ordinal) >= 0;
+        }
+        else
+        {
+            match = chrome && IsDoubaoPid(pid);
+        }
+
+        if (!match) return true;
+
+        long area = (long)w * hh;
+        if (area > sBestArea) { sBestArea = area; sBest = h; }
         return true;
+    }
+
+    static HashSet<uint> sPids = new HashSet<uint>();
+    static bool IsDoubaoPid(uint pid)
+    {
+        return sPids.Contains(pid);
+    }
+
+    static void RefreshPids()
+    {
+        sPids.Clear();
+        try { foreach (var p in Process.GetProcessesByName("DoubaoWork")) sPids.Add((uint)p.Id); } catch { }
+    }
+
+    static IntPtr FindDbByProcess()
+    {
+        RefreshPids();
+        if (sPids.Count == 0) return IntPtr.Zero;
+        sBest = IntPtr.Zero; sBestArea = 0; sAllowTitleFallback = false; sCb = Pick;
+        EnumWindows(sCb, IntPtr.Zero);
+        return sBest;
+    }
+
+    static IntPtr FindDbByTitle()
+    {
+        sBest = IntPtr.Zero; sBestArea = 0; sAllowTitleFallback = true; sCb = Pick;
+        EnumWindows(sCb, IntPtr.Zero);
+        return sBest;
+    }
+
+    static bool Ok(IntPtr h)
+    {
+        if (h == IntPtr.Zero || !IsWindow(h) || !IsWindowVisible(h)) return false;
+        RECT r;
+        if (!GetWindowRect(h, out r)) return false;
+        return (r.Right - r.Left) >= 600 && (r.Bottom - r.Top) >= 400;
     }
 
     static IntPtr FindDb()
     {
-        sFound = IntPtr.Zero;
-        sCb = Pick;
-        EnumWindows(sCb, IntPtr.Zero);
-        return sFound;
+        if (Ok(sCached)) return sCached;
+        IntPtr h = FindDbByProcess();
+        if (h == IntPtr.Zero) h = FindDbByTitle();   // very old builds / renamed exe
+        sCached = h;
+        return h;
     }
 
     static void Fg(IntPtr h)
@@ -164,6 +247,14 @@ static class P
         AttachThreadInput(cur, fg, true);
         SetForegroundWindow(h);
         AttachThreadInput(cur, fg, false);
+        Sleep(60);
+        if (GetForegroundWindow() != h)
+        {
+            ShowWindow(h, 6);   // minimize
+            Sleep(80);
+            ShowWindow(h, 9);   // restore -> usually steals foreground
+            SetForegroundWindow(h);
+        }
     }
 
     // put keyboard focus into Doubao's message box, otherwise Space only scrolls the chat
@@ -194,27 +285,44 @@ static class P
     static uint talkStart = 0;
     static uint lastToggle = 0;
 
+    static IntPtr WaitWindow(int ms)
+    {
+        int waited = 0;
+        IntPtr h = FindDb();
+        while (h == IntPtr.Zero && waited < ms)
+        {
+            Sleep(250);
+            waited += 250;
+            h = FindDb();
+        }
+        return h;
+    }
+
     static void StartTalk()
     {
         if (st != 0) { L("ignored (busy)"); return; }
         IntPtr db = FindDb();
         if (db == IntPtr.Zero)
         {
-            string exe = FindExe();
-            L("launching " + (exe ?? "not found"));
-            if (exe != null)
+            if (!AnyProcess())
             {
-                ShellExecuteW(IntPtr.Zero, "open", exe, null, null, 1);
-                Sleep(5500);
-                db = FindDb();
+                string exe = FindExe();
+                L("launching " + (exe ?? "not found"));
+                if (exe != null) ShellExecuteW(IntPtr.Zero, "open", exe, null, null, 1);
             }
+            else
+            {
+                L("no window (process alive), waiting");
+            }
+            db = WaitWindow(LAUNCH_WAIT_MS);
         }
-        if (db == IntPtr.Zero) { L("no window"); return; }
+        if (db == IntPtr.Zero) { L("no window (give up)"); return; }
+        if (IsIconic(db)) L("window was minimized");
         Fg(db);
         FocusInput(db);
         st = 1;
         t0 = (uint)Environment.TickCount + ARM_DELAY;
-        L("arm");
+        L("arm hwnd=" + db);
     }
 
     static void EndTalk(string why)
@@ -261,7 +369,6 @@ static class P
                             uint count = (uint)Marshal.ReadInt32(buf, off + 4);
                             if (sizeHid >= 3 && count >= 1)
                             {
-                                // layout: [reportId][usageLo][usageHi]
                                 int usage = Marshal.ReadByte(buf, off + 9) | (Marshal.ReadByte(buf, off + 10) << 8);
                                 int reportId = Marshal.ReadByte(buf, off + 8);
                                 if (usage == VOICE_USAGE)
@@ -285,6 +392,8 @@ static class P
 
     static void Main()
     {
+        try { SetProcessDPIAware(); } catch { }
+
         IntPtr hwnd = CreateWindowExW(0, "STATIC", "dbvvoice", 0, 0, 0, 0, 0,
             IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (hwnd == IntPtr.Zero) { L("create window failed"); return; }
@@ -297,7 +406,16 @@ static class P
         dev[0].dwFlags = RIDEV_INPUTSINK;
         dev[0].hwndTarget = hwnd;
         bool ok = RegisterRawInputDevices(dev, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
-        L("start rawinput=" + ok + " log=" + LogPath);
+        L(VERSION + " start rawinput=" + ok + " log=" + LogPath);
+
+        // startup self check: does process based lookup see Doubao's window?
+        IntPtr probe = FindDb();
+        if (probe != IntPtr.Zero)
+        {
+            RECT r; GetWindowRect(probe, out r);
+            L("probe ok hwnd=" + probe + " rect=" + r.Left + "," + r.Top + "," + (r.Right - r.Left) + "x" + (r.Bottom - r.Top));
+        }
+        else L("probe: no Doubao window right now");
 
         MSG m;
         while (true)
@@ -320,4 +438,3 @@ static class P
         return PeekMessageW(out m, IntPtr.Zero, 0, 0, 1) != 0;
     }
 }
-
